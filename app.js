@@ -97,7 +97,7 @@ const App = () => {
         }
 
         try {
-            // The record creation automatically adds id, username, created_at
+            // The record creation automatically adds id, username, created_at, user_id
             // We use upsert to create a new record (since no id is provided)
             const newProject = await room.collection('project').upsert({
                 title: projectData.title,
@@ -122,7 +122,7 @@ const App = () => {
         if (!editingProject) return;
 
         // Permissions are enforced server-side, but a client-side check is good practice
-        if (!currentUser || editingProject.username !== currentUser.username) {
+        if (!currentUser || editingProject.user_id !== currentUser.id) { // Use user_id for owner check
             console.error("Cannot edit project: User is not the owner.");
             alert("You can only edit your own projects.");
             return;
@@ -154,20 +154,13 @@ const App = () => {
         }
 
         const projectToDelete = projects.find(p => p.id === projectId);
-        if (!projectToDelete) {
-            console.error("Project not found locally.");
-             // If not found locally, maybe it was already deleted by another user?
-             // Or a data sync issue. Let's try deleting anyway, server will enforce permissions.
-        }
-
         // Permissions are enforced server-side, but a client-side check is good practice
-        if (!currentUser || (projectToDelete && projectToDelete.username !== currentUser.username)) {
-            console.error("Cannot delete project: User is not the owner.");
+         if (!currentUser || (projectToDelete && projectToDelete.user_id !== currentUser.id)) { // Use user_id for owner check
+             console.error("Cannot delete project: User is not the owner.");
             alert("You can only delete your own projects.");
-            // Even if the project isn't found locally, perform the check based on currentUser if projectToDelete is null.
-            // The server-side check is the final authority.
-             return; 
-        }
+             return;
+         }
+
 
         try {
             // Use delete method with the project ID
@@ -185,7 +178,12 @@ const App = () => {
             // Check if error is permission denied (though WebsimSocket error messages might not be specific)
             // If it's a permission error, alert the user they can't delete it.
             // Otherwise, it might be a network or other error.
-            alert('Failed to delete project. You can only delete your own projects.');
+            // WebsimSocket permission errors usually manifest as "Failed to update record" or similar on delete/upsert.
+            if (error.message.includes('Failed')) { // Generic check for "Failed" in message
+                 alert('Failed to delete project. You can only delete your own projects.');
+             } else {
+                 alert('Failed to delete project. Please try again.');
+             }
         }
     };
 
@@ -427,7 +425,8 @@ const ProjectEditor = ({ project, onBack, currentUser, room }) => {
     };
 
     const handleSaveChanges = async () => {
-        if (!currentUser || project.username !== currentUser.username) {
+        // Use user_id for owner check
+        if (!currentUser || project.user_id !== currentUser.id) {
             alert("You can only save changes to your own projects."); return;
         }
 
@@ -448,20 +447,15 @@ const ProjectEditor = ({ project, onBack, currentUser, room }) => {
 
             // 2. Update the project record in the database using upsert
             // Upsert with an ID will update the existing record.
-            // We only send the fields we want to update (game_data in this case).
-            // The upsert method requires the ID in the payload object.
+            // Include game_data, title, and description from the current project state.
             const updatePayload = {
                 id: project.id, // Include the project ID
+                title: project.title, // Include current project title
+                description: project.description, // Include current project description
                 game_data: { version: '1.0', components: components }
-                // Note: title, description, status, username, created_at are not included
-                // here, so they won't be changed by this upsert operation,
-                // which is the desired behavior for the editor save.
             };
 
-            // Check if components array is empty and game_data was null initially.
-            // WebsimSocket schema defines game_data as jsonb, which can be null.
-            // Sending { components: [] } is valid jsonb.
-            // Let's ensure game_data is never null if components should be stored.
+            // Ensure game_data is never null if components should be stored.
             if (!updatePayload.game_data) {
                  updatePayload.game_data = { version: '1.0', components: [] };
             }
@@ -499,7 +493,7 @@ const ProjectEditor = ({ project, onBack, currentUser, room }) => {
                 <div className="logo">{project.title}</div>
                 <div className="editor-actions">
                     {/* Only show save button if the current user is the owner */}
-                    {project.username === currentUser.username && (
+                    {project.user_id === currentUser.id && ( // Use user_id for owner check
                         <button className="btn btn-primary" onClick={handleSaveChanges} disabled={isSaving}>
                             {isSaving ? 'Saving...' : 'Save Changes'}
                         </button>
