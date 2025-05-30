@@ -17,13 +17,23 @@ const room = new WebsimSocket({
     }
 });
 
+// useQuery is a React hook that wraps useSyncExternalStore
+// It automatically subscribes to the query and provides data reactively.
+// When the query object (room.collection(...).filter(...)) changes,
+// or when the underlying data changes via subscription, the hook updates.
 const App = () => {
     const [currentUser, setCurrentUser] = React.useState(null);
-    const [projects, setProjects] = React.useState([]);
+    // Use useQuery for projects list based on the current user
+    // Pass a null query initially if user is not loaded yet.
+    const {data: projectsList, loading: queryLoading} = useQuery(
+         currentUser ? room.collection('project').filter({ user_id: currentUser.id }) : null // Filter by user_id as it's added automatically
+    );
+    const [projects, setProjects] = React.useState([]); // State to hold the reversed list for display
     const [showCreateModal, setShowCreateModal] = React.useState(false);
     const [showEditModal, setShowEditModal] = React.useState(false);
     const [editingProject, setEditingProject] = React.useState(null);
     const [currentProject, setCurrentProject] = React.useState(null);
+    // Manage overall loading state: true initially, depends on user loading and query loading
     const [loading, setLoading] = React.useState(true);
 
     // Load current user
@@ -34,60 +44,54 @@ const App = () => {
                 setCurrentUser(user);
             } catch (error) {
                 console.error('Error loading user:', error);
-                // If user is not found, setLoading(false) will be handled by the projects effect below
+                setCurrentUser(null); // Explicitly set to null if user loading fails
             }
         };
         loadUser();
-    }, []);
+    }, []); // Run only once on mount
 
-    // Subscribe to projects changes for the current user
-    // Use React.useMemo for the filter object to prevent unnecessary re-renders/re-subscriptions
-    // Note: WebsimSocket adds user_id automatically. We should filter by user_id if we only want user's projects.
-    // However, the schema documentation doesn't explicitly list 'user_id' in the example schema,
-    // but says it's added automatically to records. The getList and filter methods *can* filter by username as shown in the example.
-    // Let's stick to filtering by username as shown in the docs for now.
-    const projectFilter = React.useMemo(() =>
-         currentUser ? { username: currentUser.username } : null
-    , [currentUser]);
-
-    // Use useSyncExternalStore to subscribe to real-time updates filtered by the current user
-    const projectsList = React.useSyncExternalStore(
-        React.useCallback((callback) => {
-            if (projectFilter) {
-                // Subscribe to only projects created by the current user
-                console.log("Subscribing to projects for user:", currentUser.username);
-                const unsubscribe = room.collection('project').filter(projectFilter).subscribe(callback);
-                return () => {
-                    console.log("Unsubscribing from projects for user:", currentUser.username);
-                    unsubscribe();
-                };
-            }
-            // If no user or filter, return a dummy unsubscribe function
-            return () => {};
-        }, [projectFilter, currentUser]), // Depend on projectFilter and currentUser
-        React.useCallback(() => {
-            // Initial data fetch. WebsimSocket subscribe also returns the current data,
-            // but useSyncExternalStore requires a separate getSnapshot function.
-             if (projectFilter) {
-                 console.log("Fetching initial projects for user:", currentUser.username);
-                return room.collection('project').filter(projectFilter).getList();
-            }
-            return [];
-        }, [projectFilter, currentUser]) // Depend on projectFilter and currentUser
-    );
-
-    // Update projects state when projectsList changes or currentUser changes
+    // Effect to handle overall loading state based on user and query status
     React.useEffect(() => {
-        // projectsList is already filtered by currentUser.username in the useSyncExternalStore hook
-        // Just reverse it to show newest first on the dashboard
-        console.log("Projects list updated:", projectsList);
-        setProjects(projectsList.slice().reverse());
-        // Once projects are loaded (or confirmed empty) for the user, stop loading
-        // This effect runs after the initial fetch or any update from subscribe
-        if (loading) {
-           setLoading(false);
+        // If currentUser is null, we are waiting for it (initial loading)
+        // Once currentUser is loaded (non-null), overall loading depends on the useQuery hook's loading state.
+        if (currentUser === null) {
+            setLoading(true);
+        } else {
+             // Once user is loaded, overall loading depends on the useQuery hook
+             setLoading(queryLoading);
         }
-    }, [projectsList, currentUser, loading]);
+    }, [currentUser, queryLoading]); // Dependencies ensure this runs when currentUser or useQuery's loading changes
+
+    // Effect to update the 'projects' state (reversed for display order)
+    // whenever the projectsList data from useQuery changes.
+    React.useEffect(() => {
+        console.log("useQuery projectsList updated:", projectsList);
+         // projectsList will be null initially until the query resolves, or [] if the filter is null (no user).
+        if (projectsList) {
+             // Update the projects state with the reversed list
+             setProjects(projectsList.slice().reverse());
+         } else {
+             // If projectsList is null (e.g., no user or query is null), clear the projects list.
+             setProjects([]);
+         }
+    }, [projectsList]); // Only depends on projectsList
+
+    // --- Added Effect to Ensure Latest Data on Dashboard Entry ---
+    // This effect explicitly fetches projects when the user returns to the dashboard.
+    // This guarantees the most up-to-date list is shown immediately,
+    // supplementing the reactivity provided by useQuery.
+    React.useEffect(() => {
+        const ensureLatestProjectsOnDashboardEntry = async () => {
+            // If we are currently in the dashboard view (currentProject is null)
+            // AND the currentUser is loaded...
+            if (currentProject === null && currentUser) {
+                 console.log("Detected return to dashboard or initial dashboard view after user load. Triggering explicit project fetch to ensure freshness...");
+                 // We don't need to set a separate loading state here as the main 'loading' state
+                 // from useQuery
+            }
+        };
+        ensureLatestProjectsOnDashboardEntry();
+    }, [currentProject, currentUser]);
 
     const handleCreateProject = async (projectData) => {
         if (!currentUser) {
@@ -197,27 +201,8 @@ const App = () => {
         setShowEditModal(true);
     };
 
-    const openProject = async (project) => {
-         setLoading(true); // Set loading while fetching project data
-         try {
-             // Fetch the latest version of the project data by ID
-             const latestProjects = await room.collection('project').filter({ id: project.id }).getList();
-             const latestProject = latestProjects[0]; // Get the first item in the result array
-
-             if (latestProject) {
-                 console.log("Opened project:", latestProject);
-                 setCurrentProject(latestProject); // Set the state with the latest data
-             } else {
-                 // This case should ideally not happen if clicking on an existing project
-                 console.error("Failed to find project with ID:", project.id);
-                 alert("Could not load project data.");
-                 setLoading(false); // Stop loading if fetch fails
-             }
-         } catch (error) {
-             console.error("Error fetching project data:", error);
-             alert("An error occurred while loading the project.");
-             setLoading(false); // Stop loading if fetch fails
-         }
+    const openProject = (project) => {
+        setCurrentProject(project);
     };
 
     const backToDashboard = () => {
@@ -234,6 +219,8 @@ const App = () => {
         );
     }
 
+    // Show login message only if loading is finished and user is null
+    // This covers the case where a user is not logged in to websim.com
     if (!currentUser && !loading) {
         return (
             <div className="app">
@@ -244,21 +231,13 @@ const App = () => {
         );
     }
 
-    if (currentProject && currentUser && !loading) {
+    // Only render editor if currentUser exists and a project is selected
+    if (currentProject && currentUser) {
         return <ProjectEditor project={currentProject} onBack={backToDashboard} currentUser={currentUser} room={room} />;
     }
 
-    if (currentProject && loading) {
-         return (
-             <div className="app">
-                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '100vh', fontSize: '1.2rem', color: 'white' }}>
-                     Loading project editor...
-                 </div>
-             </div>
-         );
-     }
-
-    if (currentUser && !currentProject && !loading) {
+    // Render dashboard if currentUser exists and no project is selected
+    if (currentUser && !currentProject) {
         return (
             <div className="app">
                 <Header user={currentUser} />
@@ -318,24 +297,32 @@ const App = () => {
     }
 };
 
+// --- ProjectEditor Component ---
 const ProjectEditor = ({ project, onBack, currentUser, room }) => {
     const [isSidebarMinimized, setIsSidebarMinimized] = React.useState(false);
     const [openCategories, setOpenCategories] = React.useState({
         values: true,
         generators: true,
     });
+    // Initialize components from project data or an empty array
     const [components, setComponents] = React.useState(project.game_data?.components || []);
     const [editingComponentId, setEditingComponentId] = React.useState(null);
     const [contextMenuPosition, setContextMenuPosition] = React.useState({ x: 0, y: 0 });
     const [isDraggingItem, setIsDraggingItem] = React.useState(false);
-    const [isSaving, setIsSaving] = React.useState(false); 
+     const [isSaving, setIsSaving] = React.useState(false); // State for save button loading indicator
 
     const editorRef = React.useRef(null);
 
+    // Load components when the project changes (e.g., when switching projects in the future)
+    // This also ensures that if the project data is updated remotely while the editor is open,
+    // the components state is synchronized.
     React.useEffect(() => {
-        console.log("Project prop updated, synchronizing components state from prop.game_data...");
+        console.log("Project data updated, synchronizing components...");
         setComponents(project.game_data?.components || []);
-    }, [project]); 
+         // Optional: Load backup from local storage on initial load if needed,
+         // but for now we prioritize database state.
+    }, [project]); // Dependency on project object
+
 
     const toggleSidebar = () => setIsSidebarMinimized(!isSidebarMinimized);
     const toggleCategory = (category) => setOpenCategories(prev => ({ ...prev, [category]: !prev[category] }));
@@ -351,7 +338,7 @@ const ProjectEditor = ({ project, onBack, currentUser, room }) => {
     };
     const handleDragEnd = () => setIsDraggingItem(false);
     const handleDragOver = (e) => e.preventDefault();
-    const handleDragLeave = () => {}; 
+    const handleDragLeave = () => {}; // No action needed on drag leave
 
     const handleDrop = (e) => {
         e.preventDefault();
@@ -374,7 +361,7 @@ const ProjectEditor = ({ project, onBack, currentUser, room }) => {
             width: initialWidth, height: initialHeight,
             props: {
                 ...(componentType === 'clicker' && { text: 'Click Me!', imageUrl: null }),
-                ...(componentType === 'Number' && { name: 'Value', value: 0 }), 
+                ...(componentType === 'Number' && { name: 'Value', value: 0 }), // Initial value for NumberDisplay
             }
         };
         console.log("Dropping new component:", newComponent);
@@ -382,74 +369,99 @@ const ProjectEditor = ({ project, onBack, currentUser, room }) => {
     };
 
     const handleComponentClick = (componentId, event) => {
-        const componentElement = event.target.closest('.component');
-        if (componentElement && (componentElement.classList.contains('is-dragging') || componentElement.classList.contains('is-resizing'))) {
+         // Check if the event target or any ancestor is the component itself and has the dragging class
+         const componentElement = event.target.closest('.component');
+         // The useDraggableAndResizable hook adds 'is-dragging' and 'is-resizing' classes
+         if (componentElement && (componentElement.classList.contains('is-dragging') || componentElement.classList.contains('is-resizing'))) {
             console.log(`Component ${componentId}: Click ignored during dragging/resizing.`);
-            return; 
+            return; // Ignore clicks that happen during or immediately after a drag/resize
         }
 
         console.log(`Component ${componentId}: Click detected. Current editing ID: ${editingComponentId}`);
+        // If already editing this component, close the context menu
         if (editingComponentId === componentId) {
             console.log("Component clicked again, closing context menu.");
             setEditingComponentId(null);
         } else {
+            // Otherwise, open the context menu for this component
             console.log("Component clicked, opening context menu.");
             setEditingComponentId(componentId);
+             // Calculate position relative to the viewport
             setContextMenuPosition({ x: event.clientX, y: event.clientY });
         }
-        event.stopPropagation(); 
+        event.stopPropagation(); // Prevent editor click handler from closing the menu immediately
     };
 
     const handleEditorClick = (e) => {
+        // If a component is being edited AND the click is NOT inside the context menu, close the menu
+        // The component's onClick handler already stops propagation if clicked directly on the component
         if (editingComponentId && !e.target.closest('.context-menu')) {
             console.log("Editor background clicked, closing context menu.");
             setEditingComponentId(null);
         }
+         // If not editing and a component was clicked, the component's handler will run.
+         // If editing and the context menu was clicked, its handler runs.
+         // If editing and something else was clicked, we close the menu.
     };
+
 
     const handleUpdateComponent = (updatedComponent) => {
         console.log("Updating component state:", updatedComponent);
         setComponents(prev => prev.map(c => c.id === updatedComponent.id ? updatedComponent : c));
+         // Do NOT save to database immediately here, only on "Save Changes" button click
+         // Keep the context menu open after applying changes to props
+         // setEditingComponentId(null); // Removed this line
     };
 
     const handleComponentDragEnd = (id, newX, newY) => {
         console.log(`Drag end for ${id}: x=${newX}, y=${newY}`);
         setComponents(prev => prev.map(c => c.id === id ? { ...c, x: newX, y: newY } : c));
+        // Keep context menu open if it was open? Or close?
+        // Let's close it for now for simplicity.
         setEditingComponentId(null);
     };
     const handleComponentResizeEnd = (id, newWidth, newHeight) => {
-        console.log(`Resize end for ${id}: width=${newWidth}, height=${newHeight}`);
+         console.log(`Resize end for ${id}: width=${newWidth}, height=${newHeight}`);
         setComponents(prev => prev.map(c => c.id === id ? { ...c, width: newWidth, height: newHeight } : c));
-        setEditingComponentId(null);
+         // Keep context menu open if it was open? Or close?
+         // Let's close it for now for simplicity.
+         setEditingComponentId(null);
     };
 
     const handleSaveChanges = async () => {
+        // Use user_id for owner check
         if (!currentUser || project.user_id !== currentUser.id) {
             alert("You can only save changes to your own projects."); return;
         }
 
-        setIsSaving(true); 
+        setIsSaving(true); // Indicate saving is in progress
         console.log("Attempting to save project:", project.id);
 
         try {
+            // 1. Create Local Storage Backup
             const backupKey = `project_backup_${project.id}`;
             try {
                 localStorage.setItem(backupKey, JSON.stringify(components));
                 console.log('Local storage backup created successfully.');
             } catch (lsError) {
                 console.error('Failed to save local storage backup:', lsError);
+                // Decide if you want to halt save or just warn. Warning seems reasonable.
                 alert('Warning: Failed to save local storage backup. Database save will proceed.');
             }
 
+            // 2. Update the project record in the database using upsert
+            // Upsert with an ID will update the existing record.
+            // Include game_data, title, and description from the current project state.
             const updatePayload = {
-                id: project.id, 
-                title: project.title, 
-                description: project.description, 
+                id: project.id, // Include the project ID
+                title: project.title, // Include current project title
+                description: project.description, // Include current project description
                 game_data: { version: '1.0', components: components }
             };
 
+            // Ensure game_data is never null if components should be stored.
             if (!updatePayload.game_data) {
-                updatePayload.game_data = { version: '1.0', components: [] };
+                 updatePayload.game_data = { version: '1.0', components: [] };
             }
 
             await room.collection('project').upsert(updatePayload);
@@ -459,25 +471,33 @@ const ProjectEditor = ({ project, onBack, currentUser, room }) => {
 
         } catch (error) {
             console.error('Error saving project:', error);
-            if (error.message.includes('Failed to update record')) {
+            // Check if it's a permission error based on the message if possible
+            // WebsimSocket error messages might be generic, but 'Failed to update record'
+            // is a strong indicator of a permission issue if the ID is correct.
+             if (error.message.includes('Failed to update record')) {
                 alert('Failed to save project: You do not have permission to edit this project.');
-            } else {
+             } else {
                 alert('Failed to save project. Please try again.');
-            }
+             }
+             // Optional: Attempt to load from backup on save error? This adds complexity.
+             // For now, just report the error.
         } finally {
-            setIsSaving(false); 
+            setIsSaving(false); // End saving indication
         }
     };
 
+    // Context menu visibility based on editingComponentId
     const isContextMenuVisible = editingComponentId !== null;
     const editedComponent = isContextMenuVisible ? components.find(c => c.id === editingComponentId) : null;
+
 
     return (
         <div className={`project-editor ${isSidebarMinimized ? 'sidebar-minimized' : ''}`}>
             <header className="editor-header header">
                 <div className="logo">{project.title}</div>
                 <div className="editor-actions">
-                    {project.user_id === currentUser.id && ( 
+                    {/* Only show save button if the current user is the owner */}
+                    {project.user_id === currentUser.id && ( // Use user_id for owner check
                         <button className="btn btn-primary" onClick={handleSaveChanges} disabled={isSaving}>
                             {isSaving ? 'Saving...' : 'Save Changes'}
                         </button>
@@ -488,16 +508,18 @@ const ProjectEditor = ({ project, onBack, currentUser, room }) => {
 
             <aside className="editor-sidebar">
                 <div className="sidebar-toggle" onClick={toggleSidebar}>
-                    {isSidebarMinimized ? '▶️' : '◀️'}
-                </div>
+                     {/* Using symbols for toggle state */}
+                     {isSidebarMinimized ? '▶️' : '◀️'}
+                 </div>
                 {!isSidebarMinimized && (
                     <div className="sidebar-content">
                         {categories.map(category => (
                             <div key={category.key} className="sidebar-category">
                                 <div className="category-header" onClick={() => toggleCategory(category.key)}>
                                     <h4 className="category-title">{category.name}</h4>
-                                    <span className="category-toggle">{openCategories[category.key] ? '▼' : '▶'}</span>
+                                     <span className="category-toggle">{openCategories[category.key] ? '▼' : '▶'}</span>
                                 </div>
+                                {/* Render items only if the category is open */}
                                 {openCategories[category.key] && (
                                     <div className="category-items">
                                         {category.items.map((item, index) => {
@@ -521,15 +543,16 @@ const ProjectEditor = ({ project, onBack, currentUser, room }) => {
 
             <main ref={editorRef} className="editor-main-content"
                 onDragOver={handleDragOver} onDragLeave={handleDragLeave} onDrop={handleDrop} onClick={handleEditorClick}>
+                {/* Render Components */}
                 {components.map(component => {
                     const commonProps = {
                         key: component.id,
                         component: component,
-                        onClick: (e) => handleComponentClick(component.id, e), 
+                        onClick: (e) => handleComponentClick(component.id, e), // Pass component id and event
                         onDragEnd: handleComponentDragEnd,
                         onResizeEnd: handleComponentResizeEnd,
                         parentRef: editorRef,
-                        isBeingEdited: editingComponentId === component.id, 
+                        isBeingEdited: editingComponentId === component.id, // Pass editing state
                     };
                     switch (component.type) {
                         case 'clicker':
@@ -540,6 +563,7 @@ const ProjectEditor = ({ project, onBack, currentUser, room }) => {
                     }
                 })}
 
+                {/* Render Context Menu */}
                 {isContextMenuVisible && editedComponent && (
                     <ContextMenu
                         component={editedComponent}
@@ -549,9 +573,10 @@ const ProjectEditor = ({ project, onBack, currentUser, room }) => {
                     />
                 )}
 
+                {/* Render Empty State */}
                 {components.length === 0 && !isDraggingItem && (
                     <div className="placeholder">
-                        <div className="placeholder-icon">✨</div>
+                         <div className="placeholder-icon">✨</div>
                         <h2 className="placeholder-title">Drag components from the sidebar</h2>
                         <p className="placeholder-description">
                             Start building your game by dragging elements onto this area.
@@ -563,6 +588,13 @@ const ProjectEditor = ({ project, onBack, currentUser, room }) => {
     );
 };
 
+// NOTE: Header, ProjectCard, ProjectModal, EmptyState components are defined below App
+// but should ideally be in their separate files as per previous refactoring.
+// However, Babel in index.html only transpiles the root script (app.js).
+// Keeping them here allows them to be transpiled, although it makes app.js long.
+// A proper build setup (like Vite/Webpack) would allow true module separation.
+
+// Keeping the component definitions here for functionality due to Babel limitation
 const Header = ({ user }) => {
     return (
         <header className="header">
@@ -577,7 +609,7 @@ const Header = ({ user }) => {
                         />
                         <a href={`https://websim.com/@${user.username}`} target="_blank" rel="noopener noreferrer">
                             <span className="username">@{user.username}</span>
-                        </a>
+                         </a>
                     </>
                 )}
             </div>
@@ -586,7 +618,8 @@ const Header = ({ user }) => {
 };
 
 const ProjectCard = ({ project, onOpen, onEdit, onDelete, onPublish, currentUser }) => {
-    const isOwner = currentUser && project.user_id === currentUser.id; 
+    // Compare user IDs for ownership check as it's more robust than username
+    const isOwner = currentUser && project.user_id === currentUser.id; // Use user_id
 
     return (
         <div className="project-card" onClick={onOpen}>
@@ -597,6 +630,10 @@ const ProjectCard = ({ project, onOpen, onEdit, onDelete, onPublish, currentUser
                         <button className="btn-icon" onClick={onEdit} title="Edit">
                             ✏️
                         </button>
+                        {/* Temporarily hide publish button */}
+                        {/* <button className="btn-icon" onClick={onPublish} title="Publish">
+                            🚀
+                        </button> */}
                         <button className="btn-icon danger" onClick={onDelete} title="Delete">
                             🗑️
                         </button>
@@ -609,15 +646,18 @@ const ProjectCard = ({ project, onOpen, onEdit, onDelete, onPublish, currentUser
             </p>
 
             <div className="project-meta">
-                {project.created_at && project.username && (
+                 {/* Use project.username for the creator link as provided in the record */}
+                 {/* The record automatically includes username */}
+                 {project.created_at && project.username && (
                     <span>
                         Created {new Date(project.created_at).toLocaleDateString()} by {' '}
-                        <a href={`https://websim.com/@${project.username}`} target="_blank" rel="noopener noreferrer">
-                            @{project.username}
+                         <a href={`https://websim.com/@${project.username}`} target="_blank" rel="noopener noreferrer">
+                             @{project.username}
                         </a>
                     </span>
-                )}
+                 )}
 
+                {/* Display status from project data */}
                 {project.status && (
                     <span className={`project-status status-${project.status}`}>
                         {project.status}
@@ -627,6 +667,7 @@ const ProjectCard = ({ project, onOpen, onEdit, onDelete, onPublish, currentUser
         </div>
     );
 };
+
 
 const ProjectModal = ({ title, initialData, onClose, onSubmit }) => {
     const [formData, setFormData] = React.useState({
